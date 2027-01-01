@@ -35,7 +35,9 @@ jobs:
               }
           }
           dependencies { implementation 'androidx.media3:media3-transformer:1.4.1'
-                         implementation 'androidx.media3:media3-effect:1.4.1' }
+                         implementation 'androidx.media3:media3-effect:1.4.1'
+                          implementation 'androidx.media3:media3-exoplayer:1.4.1'
+                          implementation 'androidx.media3:media3-ui:1.4.1' }
           EOF
 
           mkdir -p app/src/main/res/drawable
@@ -83,6 +85,13 @@ jobs:
           import android.view.Gravity;
           import android.view.View;
           import android.widget.*;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.graphics.Typeface;
+          import android.text.style.*;
+          import androidx.media3.common.Player;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.ui.PlayerView;
           import androidx.media3.common.Effect;
           import androidx.media3.common.MediaItem;
           import androidx.media3.common.audio.AudioProcessor;
@@ -96,18 +105,29 @@ jobs:
           import java.util.function.IntConsumer;
 
           public class MainActivity extends Activity {
-              private final String[] filters = {"কোনোটা না", "সাদা-কালো", "উজ্জ্বল", "অন্ধকার", "কড়া", "রঙিন", "উষ্ণ", "ঠান্ডা", "ভিনটেজ"};
-              private final String[] effects = {"কোনোটা না", "উল্টো রং", "আয়না", "জুম", "শেক"};
+              private final String[] filters = {"None", "Black & White", "Bright", "Dark", "Contrast", "Vivid", "Warm", "Cool", "Vintage"};
+              private final String[] effects = {"None", "Invert", "Mirror", "Zoom", "Shake", "Spin", "Swing", "Slide", "Pulse"};
               private final String[] speeds = {"0.5x", "1x", "1.5x", "2x", "3x"};
-              private final String[] ratios = {"আসল", "9:16", "1:1", "16:9", "4:5"};
+              private final String[] ratios = {"Original", "9:16", "1:1", "16:9", "4:5"};
               private final float[] ratioValues = {0, 9f / 16, 1, 16f / 9, 4f / 5};
-              private final String[] stickers = {"কোনোটা না", "😀", "😂", "😍", "🔥", "❤️", "⭐", "🎉"};
+              private final String[] stickers = {"None", "😀", "😂", "😍", "🔥", "❤️", "⭐", "🎉"};
 
               private int filter, effect, speed, crop, canvas, turn, sticker;
               private boolean mute, editing;
               private String caption = "";
               private Uri source;
-              private VideoView video;
+              private final String[] fonts = {"sans-serif", "serif", "monospace", "cursive", "casual"};
+              private final String[] colorNames = {"White", "Yellow", "Red", "Green", "Blue", "Black"};
+              private final int[] colors = {0xFFFFFFFF, 0xFFFFD600, 0xFFFF1744, 0xFF00E676, 0xFF2979FF, 0xFF000000};
+              private final String[] sizes = {"Small", "Medium", "Large"};
+              private final int[] sizeValues = {50, 90, 140};
+              private int font, color, size = 1;
+              private float textX, textY;
+              private int savedStart, savedEnd;
+              private String projectId;
+              private PlayerView video;
+              private ExoPlayer player;
+              private long position;
               private SeekBar start, end;
               private TextView info;
               private Button export;
@@ -135,26 +155,99 @@ jobs:
                   return b;
               }
 
+              private android.content.SharedPreferences store() {
+                  return getSharedPreferences("projects", MODE_PRIVATE);
+              }
+
               private void showHome() {
+                  saveProject();
                   editing = false;
+                  releasePlayer();
                   LinearLayout home = column();
-                  home.setGravity(Gravity.CENTER);
                   TextView title = new TextView(this);
                   title.setText("YtLALON");
-                  title.setTextSize(40);
+                  title.setTextSize(36);
                   title.setTextColor(0xFFFFC93C);
                   title.setGravity(Gravity.CENTER);
                   home.addView(title);
-                  home.addView(button("🎬\nভিডিও", () -> new AlertDialog.Builder(this)
-                          .setTitle("ভিডিও")
-                          .setPositiveButton("+ নতুন প্রজেক্ট", (d, w) -> pick())
-                          .show()), new LinearLayout.LayoutParams(420, 320));
+                  home.addView(button("+  New Project", this::pick), new LinearLayout.LayoutParams(-1, 240));
+                  TextView heading = new TextView(this);
+                  heading.setText("\nMy Projects");
+                  heading.setTextColor(0xFFFFFFFF);
+                  heading.setTextSize(20);
+                  home.addView(heading);
+                  LinearLayout list = new LinearLayout(this);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  List<String> ids = new ArrayList<>(store().getAll().keySet());
+                  Collections.sort(ids, Collections.reverseOrder());
+                  for (String id : ids) {
+                      String date = new java.text.SimpleDateFormat("dd MMM, hh:mm a", Locale.US).format(new Date(Long.parseLong(id)));
+                      Button item = button("Project  -  " + date, () -> openProject(id));
+                      item.setOnLongClickListener(x -> {
+                          new AlertDialog.Builder(this).setTitle("Delete this project?")
+                                  .setPositiveButton("Delete", (d, w) -> {
+                                      store().edit().remove(id).apply();
+                                      projectId = null;
+                                      showHome();
+                                  })
+                                  .setNegativeButton("Cancel", null).show();
+                          return true;
+                      });
+                      list.addView(item);
+                  }
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(list);
+                  home.addView(scroll);
                   setContentView(home);
               }
 
+              private void saveProject() {
+                  if (!editing || projectId == null) return;
+                  try {
+                      org.json.JSONObject o = new org.json.JSONObject();
+                      o.put("uri", source.toString());
+                      int[] values = {filter, effect, speed, crop, canvas, turn, sticker, font, color, size,
+                              start.getMax() > 0 ? start.getProgress() : savedStart,
+                              end.getMax() > 0 ? end.getProgress() : savedEnd};
+                      o.put("values", new org.json.JSONArray(values));
+                      o.put("x", textX);
+                      o.put("y", textY);
+                      o.put("mute", mute);
+                      o.put("caption", caption);
+                      store().edit().putString(projectId, o.toString()).apply();
+                  } catch (org.json.JSONException ignored) {
+                  }
+              }
+
+              private void openProject(String id) {
+                  try {
+                      org.json.JSONObject o = new org.json.JSONObject(store().getString(id, ""));
+                      source = Uri.parse(o.getString("uri"));
+                      getContentResolver().openInputStream(source).close();
+                      org.json.JSONArray n = o.getJSONArray("values");
+                      filter = n.getInt(0); effect = n.getInt(1); speed = n.getInt(2); crop = n.getInt(3);
+                      canvas = n.getInt(4); turn = n.getInt(5); sticker = n.getInt(6); font = n.getInt(7);
+                      color = n.getInt(8); size = n.getInt(9); savedStart = n.getInt(10); savedEnd = n.getInt(11);
+                      textX = (float) o.getDouble("x");
+                      textY = (float) o.getDouble("y");
+                      mute = o.getBoolean("mute");
+                      caption = o.getString("caption");
+                      projectId = id;
+                      position = 0;
+                      showEditor();
+                  } catch (Exception e) {
+                      toast("This video is no longer available");
+                  }
+              }
+
               private void pick() {
-                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  Intent i;
+                  if (android.os.Build.VERSION.SDK_INT >= 33) {
+                      i = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                  } else {
+                      i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                  }
                   i.setType("video/*");
                   startActivityForResult(i, 1);
               }
@@ -164,8 +257,15 @@ jobs:
                   super.onActivityResult(request, result, data);
                   if (request == 1 && result == RESULT_OK && data != null) {
                       source = data.getData();
-                      filter = effect = crop = canvas = turn = sticker = 0;
-                      speed = 1;
+                      try {
+                          getContentResolver().takePersistableUriPermission(source, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      } catch (SecurityException ignored) {
+                      }
+                      projectId = String.valueOf(System.currentTimeMillis());
+                      filter = effect = crop = canvas = turn = sticker = font = color = savedStart = savedEnd = 0;
+                      speed = size = 1;
+                      textX = textY = 0;
+                      position = 0;
                       mute = false;
                       caption = "";
                       showEditor();
@@ -189,35 +289,50 @@ jobs:
                   top.addView(export);
                   root.addView(top);
 
-                  video = new VideoView(this);
+                  video = new PlayerView(this);
+                  video.setUseController(false);
+                  video.getVideoSurfaceView().setOnTouchListener((view, event) -> {
+                      if (event.getAction() == android.view.MotionEvent.ACTION_UP) {
+                          textX = Math.max(-1, Math.min(1, event.getX() / view.getWidth() * 2 - 1));
+                          textY = Math.max(-1, Math.min(1, 1 - event.getY() / view.getHeight() * 2));
+                          if (!caption.isEmpty() || sticker > 0) refresh();
+                      }
+                      return true;
+                  });
                   root.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
                   root.addView(button("▶ / ❚❚", () -> {
-                      if (video.isPlaying()) video.pause();
-                      else video.start();
+                      if (player == null) return;
+                      if (player.isPlaying()) player.pause();
+                      else player.play();
                   }));
 
                   LinearLayout tools = new LinearLayout(this);
                   tool(tools, "🖼\nCanvas", () -> choose("Canvas", ratios, canvas, i -> canvas = i));
                   tool(tools, "😀\nSticker", () -> choose("Sticker", stickers, sticker, i -> sticker = i));
                   tool(tools, "T\nText", this::askText);
+                  tool(tools, "🔠\nSize", () -> choose("Size", sizes, size, i -> size = i));
+                  tool(tools, "🅰\nFont", () -> choose("Font", fonts, font, i -> font = i));
+                  tool(tools, "🎨\nColor", () -> choose("Color", colorNames, color, i -> color = i));
+                  tool(tools, "↕\nPosition", () -> toast("Tap on the video to place the text"));
                   tool(tools, "★\nEffect", () -> choose("Effect", effects, effect, i -> effect = i));
                   tool(tools, "◐\nFilter", () -> choose("Filter", filters, filter, i -> filter = i));
                   tool(tools, "⏩\nSpeed", () -> choose("Speed", speeds, speed, i -> speed = i));
                   tool(tools, "✂\nCrop", () -> choose("Crop", ratios, crop, i -> crop = i));
                   tool(tools, "⟲\nRotate", () -> {
                       turn = (turn + 1) % 4;
-                      toast("ঘোরানো: " + turn * 90 + "°");
+                      refresh();
                   });
                   tool(tools, "🔊\nVolume", () -> {
                       mute = !mute;
-                      toast(mute ? "শব্দ বন্ধ" : "শব্দ চালু");
+                      toast(mute ? "Muted" : "Sound on");
+                      if (player != null) player.setVolume(mute ? 0 : 1);
                   });
                   String[] later = {"Audio", "PIP", "Split", "Delete", "Background", "Animation",
                           "AI Cut", "Voice Enhance", "Switch", "Enhance", "Stabilizer", "Cutout", "Mask",
                           "Templates", "Opacity", "Replace", "Voice Effect", "Duplicate", "Freeze",
                           "Capture", "Reverse", "Ease", "Auto Caption"};
                   for (String name : later) {
-                      tool(tools, "⏳\n" + name, () -> toast(name + " পরের ধাপে আসবে"));
+                      tool(tools, "⏳\n" + name, () -> toast(name + " is coming soon"));
                   }
                   HorizontalScrollView scroll = new HorizontalScrollView(this);
                   scroll.addView(tools);
@@ -230,13 +345,15 @@ jobs:
                   root.addView(info);
                   start = new SeekBar(this);
                   end = new SeekBar(this);
+                  start.setMax(0);
+                  end.setMax(0);
                   root.addView(start);
                   root.addView(end);
                   setContentView(root);
 
                   SeekBar.OnSeekBarChangeListener listener = new SeekBar.OnSeekBarChangeListener() {
                       public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                          if (fromUser) video.seekTo(value * 1000);
+                          if (fromUser && player != null) player.seekTo(value * 1000L);
                           showRange();
                       }
                       public void onStartTrackingTouch(SeekBar bar) {}
@@ -244,16 +361,7 @@ jobs:
                   };
                   start.setOnSeekBarChangeListener(listener);
                   end.setOnSeekBarChangeListener(listener);
-                  video.setOnPreparedListener(p -> {
-                      int seconds = p.getDuration() / 1000;
-                      start.setMax(seconds);
-                      end.setMax(seconds);
-                      end.setProgress(seconds);
-                      export.setEnabled(true);
-                      showRange();
-                      video.start();
-                  });
-                  video.setVideoURI(source);
+                  refresh();
                   loadTimeline(source, timeline);
               }
 
@@ -287,7 +395,8 @@ jobs:
                   new AlertDialog.Builder(this).setTitle(title)
                           .setSingleChoiceItems(items, current, (d, i) -> {
                               picked.accept(i);
-                              toast(items[i] + " বাছাই হয়েছে");
+                              refresh();
+                              toast(items[i] + " selected");
                               d.dismiss();
                           }).show();
               }
@@ -296,17 +405,72 @@ jobs:
                   EditText box = new EditText(this);
                   box.setText(caption);
                   new AlertDialog.Builder(this).setTitle("Text").setView(box)
-                          .setPositiveButton("ঠিক আছে", (d, w) -> caption = box.getText().toString().trim())
+                          .setPositiveButton("OK", (d, w) -> {
+                              caption = box.getText().toString().trim();
+                              refresh();
+                          })
                           .show();
               }
 
               private void showRange() {
-                  info.setText("কাট: " + start.getProgress() + " সে. থেকে " + end.getProgress() + " সে.");
+                  info.setText("Trim: " + start.getProgress() + "s - " + end.getProgress() + "s");
               }
 
-              private EditedMediaItem edited(MediaItem item) {
+              private float rate() {
+                  return Float.parseFloat(speeds[speed].replace("x", ""));
+              }
+
+              private void releasePlayer() {
+                  if (player == null) return;
+                  position = player.getCurrentPosition();
+                  player.release();
+                  player = null;
+              }
+
+              private void refresh() {
+                  releasePlayer();
+                  player = new ExoPlayer.Builder(this).build();
+                  video.setPlayer(player);
+                  player.setVideoEffects(videoEffects());
+                  player.setMediaItem(MediaItem.fromUri(source));
+                  player.setRepeatMode(Player.REPEAT_MODE_ONE);
+                  player.setPlaybackSpeed(rate());
+                  player.setVolume(mute ? 0 : 1);
+                  player.addListener(new Player.Listener() {
+                      @Override
+                      public void onPlaybackStateChanged(int state) {
+                          if (state != Player.STATE_READY || export.isEnabled() || !export.getText().toString().equals("Export")) return;
+                          int seconds = (int) (player.getDuration() / 1000);
+                          if (end.getMax() != seconds) {
+                              start.setMax(seconds);
+                              end.setMax(seconds);
+                              end.setProgress(savedEnd > 0 ? savedEnd : seconds);
+                              start.setProgress(savedStart);
+                          }
+                          export.setEnabled(true);
+                          showRange();
+                      }
+                  });
+                  player.seekTo(position);
+                  player.prepare();
+                  player.play();
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  saveProject();
+                  releasePlayer();
+              }
+
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  if (editing && player == null) refresh();
+              }
+
+              private List<Effect> videoEffects() {
                   List<Effect> v = new ArrayList<>();
-                  List<AudioProcessor> a = new ArrayList<>();
                   if (turn > 0) v.add(new ScaleAndRotateTransformation.Builder().setRotationDegrees(turn * 90f).build());
                   if (crop > 0) v.add(Presentation.createForAspectRatio(ratioValues[crop], Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP));
                   if (canvas > 0) v.add(Presentation.createForAspectRatio(ratioValues[canvas], Presentation.LAYOUT_SCALE_TO_FIT));
@@ -337,27 +501,50 @@ jobs:
                       m.postTranslate(0.03f * (float) Math.sin(time / 30000.0), 0.03f * (float) Math.cos(time / 23000.0));
                       return m;
                   });
-                  float rate = Float.parseFloat(speeds[speed].replace("x", ""));
-                  if (rate != 1f) {
-                      SonicAudioProcessor sonic = new SonicAudioProcessor();
-                      sonic.setSpeed(rate);
-                      a.add(sonic);
-                      v.add(new SpeedChangeEffect(rate));
-                  }
                   String text = ((sticker > 0 ? stickers[sticker] + "\n" : "") + caption).trim();
                   if (!text.isEmpty()) {
-                      v.add(new OverlayEffect(ImmutableList.of(TextOverlay.createStaticTextOverlay(new SpannableString(text)))));
+                      SpannableString styled = new SpannableString(text);
+                      styled.setSpan(new ForegroundColorSpan(colors[color]), 0, text.length(), 0);
+                      styled.setSpan(new TypefaceSpan(fonts[font]), 0, text.length(), 0);
+                      styled.setSpan(new AbsoluteSizeSpan(sizeValues[size]), 0, text.length(), 0);
+                      styled.setSpan(new StyleSpan(Typeface.BOLD), 0, text.length(), 0);
+                      OverlaySettings where = new OverlaySettings.Builder().setBackgroundFrameAnchor(textX, textY).build();
+                      v.add(new OverlayEffect(ImmutableList.of(TextOverlay.createStaticTextOverlay(styled, where))));
+                  }
+                  if (effect >= 5) v.add((MatrixTransformation) time -> {
+                      Matrix m = new Matrix();
+                      float t = time / 1000000f;
+                      if (effect == 5) m.postRotate(t * 90 % 360);
+                      if (effect == 6) m.postRotate(8 * (float) Math.sin(t * 3));
+                      if (effect == 7) m.postTranslate(0.25f * (float) Math.sin(t * 2), 0);
+                      if (effect == 8) {
+                          float z = t % 0.5f < 0.25f ? 1.15f : 1f;
+                          m.postScale(z, z);
+                      }
+                      return m;
+                  });
+                  return v;
+              }
+
+              private EditedMediaItem edited(MediaItem item) {
+                  List<Effect> v = videoEffects();
+                  List<AudioProcessor> a = new ArrayList<>();
+                  if (rate() != 1f) {
+                      SonicAudioProcessor sonic = new SonicAudioProcessor();
+                      sonic.setSpeed(rate());
+                      a.add(sonic);
+                      v.add(new SpeedChangeEffect(rate()));
                   }
                   return new EditedMediaItem.Builder(item).setRemoveAudio(mute).setEffects(new Effects(a, v)).build();
               }
 
               private void export() {
                   if (end.getProgress() <= start.getProgress()) {
-                      toast("শেষ সময় শুরুর চেয়ে বেশি দিন");
+                      toast("End must be after start");
                       return;
                   }
                   export.setEnabled(false);
-                  export.setText("সেভ হচ্ছে...");
+                  export.setText("Saving...");
                   File temp = new File(getCacheDir(), "out.mp4");
                   temp.delete();
                   MediaItem item = new MediaItem.Builder().setUri(source)
@@ -366,7 +553,8 @@ jobs:
                                   .setEndPositionMs(end.getProgress() * 1000L)
                                   .build())
                           .build();
-                  new Transformer.Builder(this)
+                  if (player != null) player.pause();
+                  Transformer transformer = new Transformer.Builder(this)
                           .addListener(new Transformer.Listener() {
                               @Override
                               public void onCompleted(Composition c, ExportResult r) {
@@ -374,16 +562,27 @@ jobs:
                               }
                               @Override
                               public void onError(Composition c, ExportResult r, ExportException e) {
-                                  done("সমস্যা: " + e.getErrorCodeName());
+                                  done("Error: " + e.getErrorCodeName());
                               }
                           })
-                          .build()
-                          .start(edited(item), temp.getAbsolutePath());
+                          .build();
+                  transformer.start(edited(item), temp.getAbsolutePath());
+                  Handler handler = new Handler(Looper.getMainLooper());
+                  ProgressHolder holder = new ProgressHolder();
+                  handler.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          int state = transformer.getProgress(holder);
+                          if (state == Transformer.PROGRESS_STATE_NOT_STARTED) return;
+                          if (state == Transformer.PROGRESS_STATE_AVAILABLE) export.setText(holder.progress + "%");
+                          handler.postDelayed(this, 300);
+                      }
+                  });
               }
 
               private void copyToGallery(File temp) {
                   new Thread(() -> {
-                      String message = "গ্যালারির Movies ফোল্ডারে সেভ হয়েছে";
+                      String message = "Saved to Gallery (Movies)";
                       try {
                           ContentValues values = new ContentValues();
                           values.put(MediaStore.Video.Media.DISPLAY_NAME, "YtLALON_" + System.currentTimeMillis() + ".mp4");
@@ -393,7 +592,7 @@ jobs:
                               Files.copy(temp.toPath(), out);
                           }
                       } catch (Exception e) {
-                          message = "সেভ করা যায়নি: " + e.getMessage();
+                          message = "Save failed: " + e.getMessage();
                       }
                       String result = message;
                       runOnUiThread(() -> done(result));
