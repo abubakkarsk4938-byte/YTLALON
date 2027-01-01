@@ -352,6 +352,36 @@ jobs:
                   }).show();
               }
 
+              private PlayerView video;
+              private ExoPlayer player;
+              private long position;
+              private SeekBar start, end;
+              private TextView info;
+              private Button export;
+              private LinearLayout timeline;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  showHome();
+              }
+
+              private LinearLayout column() {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setBackgroundColor(0xFF121216);
+                  box.setPadding(24, 64, 24, 24);
+                  return box;
+              }
+
+              private Button button(String label, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(v -> action.run());
+                  return b;
+              }
+
               private android.content.SharedPreferences store() {
                   return getSharedPreferences("projects", MODE_PRIVATE);
               }
