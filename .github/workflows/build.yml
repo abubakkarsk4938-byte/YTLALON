@@ -127,10 +127,17 @@ jobs:
               private String projectId;
               private Bitmap photo;
               private Uri photoUri;
-              private float photoX, photoY;
               private int cutA, cutB, alpha;
-              private boolean keyPhoto, movePhoto, pending, resume = true;
-              private final List<float[]> keys = new ArrayList<>();
+              private boolean resume = true;
+              private final float[][] pose = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+              private final List<List<float[]>> keys = Arrays.asList(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+              private final List<Bitmap> clip = new java.util.concurrent.CopyOnWriteArrayList<>();
+              private final String[] targets = {"video", "text", "overlay"};
+              private Uri clipUri;
+              private int selected;
+              private long lastDraw;
+              private float lastX, lastY;
+              private TextView clock;
               private volatile long nowMs;
               private SeekBar now;
               private final Handler ticker = new Handler(Looper.getMainLooper());
@@ -139,6 +146,7 @@ jobs:
                   public void run() {
                       if (player == null) return;
                       nowMs = player.getCurrentPosition();
+                      if (clock != null) clock.setText(time(nowMs) + " / " + time(Math.max(0, player.getDuration())));
                       if (cutB > cutA && nowMs >= cutA && nowMs < cutB - 100) player.seekTo(cutB);
                       if (now != null && !now.isPressed()) {
                           now.setMax((int) Math.max(0, player.getDuration()));
@@ -148,47 +156,172 @@ jobs:
                   }
               };
 
-              private OverlaySettings settings(long us, boolean isPhoto, boolean forExport) {
-                  long ms = nowMs;
-                  if (forExport) {
-                      ms = start.getProgress() * 1000L + us / 1000;
-                      if (cutB > cutA && ms >= cutA) ms += cutB - Math.max(cutA, start.getProgress() * 1000);
-                  }
-                  float x = isPhoto ? photoX : textX, y = isPhoto ? photoY : textY;
-                  float scale = new float[]{0.6f, 1f, 1.6f}[size];
-                  if (keyPhoto == isPhoto && !keys.isEmpty() && (forExport || !pending)) {
-                      float[] before = keys.get(0), after = keys.get(keys.size() - 1);
-                      for (float[] k : keys) {
-                          if (k[0] <= ms) before = k;
-                          if (k[0] >= ms) {
-                              after = k;
-                              break;
-                          }
+              private String time(long ms) {
+                  return String.format(Locale.US, "%d:%02d.%d", ms / 60000, ms / 1000 % 60, ms / 100 % 10);
+              }
+
+              private long sourceTime(long us, boolean forExport) {
+                  if (!forExport) return nowMs;
+                  long ms = start.getProgress() * 1000L + us / 1000;
+                  if (cutB > cutA && ms >= cutA) ms += cutB - Math.max(cutA, start.getProgress() * 1000);
+                  return ms;
+              }
+
+              private float[] at(int target, long ms) {
+                  List<float[]> list = keys.get(target);
+                  synchronized (pose) {
+                      if (list.isEmpty()) return pose[target].clone();
+                      float[] before = list.get(0), after = before;
+                      for (float[] k : list) {
+                          after = k;
+                          if (k[0] >= ms) break;
+                          before = k;
                       }
-                      if (ms > after[0]) before = after;
-                      float f = after[0] > before[0] ? Math.max(0, Math.min(1, (ms - before[0]) / (after[0] - before[0]))) : 0;
-                      x = before[1] + (after[1] - before[1]) * f;
-                      y = before[2] + (after[2] - before[2]) * f;
-                      scale = before[3] + (after[3] - before[3]) * f;
+                      float f = after[0] > before[0] ? Math.max(0, Math.min(1, (ms - before[0]) / (after[0] - before[0]))) : 1;
+                      return new float[]{before[1] + (after[1] - before[1]) * f, before[2] + (after[2] - before[2]) * f,
+                              before[3] + (after[3] - before[3]) * f};
                   }
-                  return new OverlaySettings.Builder().setBackgroundFrameAnchor(x, y).setScale(scale, scale)
-                          .setAlphaScale(new float[]{1f, 0.7f, 0.4f}[alpha]).build();
+              }
+
+              private void putKey(int target, float ms) {
+                  synchronized (pose) {
+                      List<float[]> list = keys.get(target);
+                      list.removeIf(k -> Math.abs(k[0] - ms) < 200);
+                      list.add(new float[]{ms, pose[target][0], pose[target][1], pose[target][2]});
+                      list.sort((p, q) -> Float.compare(p[0], q[0]));
+                  }
+              }
+
+              private OverlaySettings settings(long us, int target, boolean forExport) {
+                  float[] p = at(target, sourceTime(us, forExport));
+                  return new OverlaySettings.Builder().setBackgroundFrameAnchor(
+                          Math.max(-1, Math.min(1, p[0])), Math.max(-1, Math.min(1, p[1]))).setScale(p[2], p[2])
+                          .setAlphaScale(target == 2 ? new float[]{1f, 0.7f, 0.4f}[alpha] : 1f).build();
               }
 
               private void addKey() {
                   if (player == null) return;
-                  if (photo == null && caption.isEmpty() && sticker == 0) {
-                      toast("Add text, emoji or a photo first");
-                      return;
+                  player.pause();
+                  nowMs = player.getCurrentPosition();
+                  float[] current = at(selected, nowMs);
+                  synchronized (pose) {
+                      pose[selected] = current;
                   }
-                  if (keys.isEmpty()) keyPhoto = movePhoto && photo != null;
-                  float ms = player.getCurrentPosition();
-                  keys.removeIf(k -> Math.abs(k[0] - ms) < 200);
-                  keys.add(new float[]{ms, keyPhoto ? photoX : textX, keyPhoto ? photoY : textY, new float[]{0.6f, 1f, 1.6f}[size]});
-                  keys.sort((p, q) -> Float.compare(p[0], q[0]));
-                  pending = false;
-                  toast("Keyframe " + keys.size() + " added");
-                  refresh();
+                  putKey(selected, nowMs);
+                  toast("Keyframe on " + targets[selected] + " at " + time(nowMs) + ". Move to another time, then drag or pinch.");
+              }
+
+              private void redraw(boolean force) {
+                  if (player == null || player.isPlaying()) return;
+                  long t = android.os.SystemClock.uptimeMillis();
+                  if (!force && t - lastDraw < 120) return;
+                  lastDraw = t;
+                  player.seekTo(player.getCurrentPosition());
+              }
+
+              private boolean near(int target, float x, float y) {
+                  float[] p = at(target, nowMs);
+                  return Math.abs(p[0] - x) < 0.4f * p[2] && Math.abs(p[1] - y) < 0.25f * p[2];
+              }
+
+              private void gestures(View surface) {
+                  android.view.ScaleGestureDetector pinch = new android.view.ScaleGestureDetector(this,
+                          new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                              @Override
+                              public boolean onScale(android.view.ScaleGestureDetector d) {
+                                  synchronized (pose) {
+                                      pose[selected][2] = Math.max(0.2f, Math.min(4f, pose[selected][2] * d.getScaleFactor()));
+                                  }
+                                  return true;
+                              }
+                          });
+                  surface.setOnTouchListener((view, e) -> {
+                      pinch.onTouchEvent(e);
+                      int action = e.getActionMasked();
+                      if (action == android.view.MotionEvent.ACTION_DOWN) {
+                          if (player != null) player.pause();
+                          float x = e.getX() / view.getWidth() * 2 - 1, y = 1 - e.getY() / view.getHeight() * 2;
+                          boolean overlay = photo != null || !clip.isEmpty();
+                          boolean text = !caption.isEmpty() || sticker > 0;
+                          selected = text && near(1, x, y) ? 1 : overlay && near(2, x, y) ? 2 : 0;
+                          float[] current = at(selected, nowMs);
+                          synchronized (pose) {
+                              pose[selected] = current;
+                          }
+                      } else if (action == android.view.MotionEvent.ACTION_MOVE && e.getPointerCount() == 1 && !pinch.isInProgress()) {
+                          synchronized (pose) {
+                              pose[selected][0] += (e.getX() - lastX) / view.getWidth() * 2;
+                              pose[selected][1] -= (e.getY() - lastY) / view.getHeight() * 2;
+                          }
+                      }
+                      lastX = e.getX();
+                      lastY = e.getY();
+                      if (action != android.view.MotionEvent.ACTION_DOWN) {
+                          if (!keys.get(selected).isEmpty()) putKey(selected, nowMs);
+                          redraw(action == android.view.MotionEvent.ACTION_UP);
+                      }
+                      return true;
+                  });
+              }
+
+              private void loadClip(Uri uri) {
+                  clip.clear();
+                  clipUri = uri;
+                  toast("Preparing video overlay...");
+                  new Thread(() -> {
+                      MediaMetadataRetriever reader = new MediaMetadataRetriever();
+                      try {
+                          reader.setDataSource(this, uri);
+                          long ms = Long.parseLong(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+                          for (long t = 0; t < Math.min(ms, 15000) && uri.equals(clipUri); t += 125) {
+                              Bitmap frame = reader.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 300, 300);
+                              if (frame != null) clip.add(frame.copy(Bitmap.Config.ARGB_8888, false));
+                          }
+                          reader.release();
+                          runOnUiThread(() -> {
+                              toast("Video overlay ready");
+                              if (editing) refresh();
+                          });
+                      } catch (Exception e) {
+                          runOnUiThread(() -> toast("Could not read that video"));
+                      }
+                  }).start();
+              }
+
+              private void photoProject(Uri image) {
+                  toast("Preparing photo...");
+                  File out = new File(getFilesDir(), projectId + ".mp4");
+                  List<Effect> size = new ArrayList<>();
+                  size.add(Presentation.createForHeight(1280));
+                  EditedMediaItem item = new EditedMediaItem.Builder(MediaItem.fromUri(image))
+                          .setDurationUs(5_000_000).setFrameRate(30)
+                          .setEffects(new Effects(new ArrayList<>(), size)).build();
+                  new Transformer.Builder(this).addListener(new Transformer.Listener() {
+                      @Override
+                      public void onCompleted(Composition c, ExportResult r) {
+                          source = Uri.fromFile(out);
+                          showEditor();
+                      }
+                      @Override
+                      public void onError(Composition c, ExportResult r, ExportException e) {
+                          toast("Photo error: " + e.getErrorCodeName());
+                      }
+                  }).build().start(item, out.getAbsolutePath());
+              }
+
+              private void pickFile(String type, int request) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType(type);
+                  startActivityForResult(i, request);
+              }
+
+              private void removeOverlay() {
+                  photo = null;
+                  photoUri = null;
+                  clip.clear();
+                  clipUri = null;
+                  keys.get(2).clear();
               }
 
               private void loadPhoto(Uri uri) {
@@ -207,52 +340,16 @@ jobs:
               }
 
               private void overlayMenu() {
-                  String[] items = {"Photo", "Emoji", "Remove photo"};
+                  String[] items = {"Photo", "Video (first 15s, no sound)", "Emoji", "Remove overlay"};
                   new AlertDialog.Builder(this).setTitle("Overlay").setItems(items, (d, i) -> {
-                      if (i == 0) {
-                          Intent pickPhoto = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                          pickPhoto.addCategory(Intent.CATEGORY_OPENABLE);
-                          pickPhoto.setType("image/*");
-                          startActivityForResult(pickPhoto, 2);
-                      } else if (i == 1) {
-                          movePhoto = false;
-                          choose("Emoji", stickers, sticker, n -> sticker = n);
-                      } else {
-                          photo = null;
-                          photoUri = null;
-                          if (keyPhoto) keys.clear();
+                      if (i == 0) pickFile("image/*", 2);
+                      else if (i == 1) pickFile("video/*", 3);
+                      else if (i == 2) choose("Emoji", stickers, sticker, n -> sticker = n);
+                      else {
+                          removeOverlay();
                           refresh();
                       }
                   }).show();
-              }
-              private PlayerView video;
-              private ExoPlayer player;
-              private long position;
-              private SeekBar start, end;
-              private TextView info;
-              private Button export;
-              private LinearLayout timeline;
-
-              @Override
-              protected void onCreate(Bundle state) {
-                  super.onCreate(state);
-                  showHome();
-              }
-
-              private LinearLayout column() {
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setBackgroundColor(0xFF121216);
-                  box.setPadding(24, 64, 24, 24);
-                  return box;
-              }
-
-              private Button button(String label, Runnable action) {
-                  Button b = new Button(this);
-                  b.setText(label);
-                  b.setAllCaps(false);
-                  b.setOnClickListener(v -> action.run());
-                  return b;
               }
 
               private android.content.SharedPreferences store() {
@@ -302,8 +399,10 @@ jobs:
                       new Thread(() -> {
                           try {
                               org.json.JSONObject o = new org.json.JSONObject(store().getString(id, ""));
-                              Bitmap thumb = getContentResolver().loadThumbnail(Uri.parse(o.getString("uri")),
-                                      new android.util.Size(200, 200), null);
+                              Uri uri = Uri.parse(o.getString("uri"));
+                              Bitmap thumb = "file".equals(uri.getScheme())
+                                      ? android.media.ThumbnailUtils.createVideoThumbnail(new File(uri.getPath()), new android.util.Size(200, 200), null)
+                                      : getContentResolver().loadThumbnail(uri, new android.util.Size(200, 200), null);
                               runOnUiThread(() -> item.setCompoundDrawablesWithIntrinsicBounds(
                                       new android.graphics.drawable.BitmapDrawable(getResources(), thumb), null, null, null));
                           } catch (Exception ignored) {
@@ -332,13 +431,19 @@ jobs:
                       o.put("cutA", cutA);
                       o.put("cutB", cutB);
                       o.put("alpha", alpha);
-                      o.put("keyPhoto", keyPhoto);
                       o.put("photo", photoUri == null ? "" : photoUri.toString());
-                      o.put("px", photoX);
-                      o.put("py", photoY);
-                      org.json.JSONArray saved = new org.json.JSONArray();
-                      for (float[] k : keys) for (float value : k) saved.put((double) value);
-                      o.put("keys", saved);
+                      o.put("clip", clipUri == null ? "" : clipUri.toString());
+                      org.json.JSONArray t = new org.json.JSONArray();
+                      org.json.JSONArray k = new org.json.JSONArray();
+                      for (int i = 0; i < 3; i++) {
+                          for (float value : pose[i]) t.put((double) value);
+                          for (float[] key : keys.get(i)) {
+                              k.put(i);
+                              for (float value : key) k.put((double) value);
+                          }
+                      }
+                      o.put("t", t);
+                      o.put("k", k);
                       store().edit().putString(projectId, o.toString()).apply();
                   } catch (org.json.JSONException ignored) {
                   }
@@ -361,14 +466,14 @@ jobs:
                       cutA = o.optInt("cutA");
                       cutB = o.optInt("cutB");
                       alpha = o.optInt("alpha");
-                      keyPhoto = o.optBoolean("keyPhoto");
-                      photoX = (float) o.optDouble("px", 0);
-                      photoY = (float) o.optDouble("py", 0);
                       if (!o.optString("photo").isEmpty()) loadPhoto(Uri.parse(o.optString("photo")));
-                      org.json.JSONArray saved = o.optJSONArray("keys");
-                      for (int i = 0; saved != null && i + 3 < saved.length(); i += 4) {
-                          keys.add(new float[]{(float) saved.getDouble(i), (float) saved.getDouble(i + 1),
-                                  (float) saved.getDouble(i + 2), (float) saved.getDouble(i + 3)});
+                      if (!o.optString("clip").isEmpty()) loadClip(Uri.parse(o.optString("clip")));
+                      org.json.JSONArray t = o.optJSONArray("t");
+                      for (int i = 0; t != null && i < 9; i++) pose[i / 3][i % 3] = (float) t.getDouble(i);
+                      org.json.JSONArray k = o.optJSONArray("k");
+                      for (int i = 0; k != null && i + 4 < k.length(); i += 5) {
+                          keys.get(k.getInt(i)).add(new float[]{(float) k.getDouble(i + 1), (float) k.getDouble(i + 2),
+                                  (float) k.getDouble(i + 3), (float) k.getDouble(i + 4)});
                       }
                       projectId = id;
                       position = 0;
@@ -379,13 +484,13 @@ jobs:
               }
 
               private void resetExtras() {
-                  photo = null;
-                  photoUri = null;
-                  photoX = photoY = 0;
-                  cutA = cutB = alpha = 0;
-                  keyPhoto = movePhoto = pending = false;
+                  removeOverlay();
+                  cutA = cutB = alpha = selected = 0;
                   resume = true;
-                  keys.clear();
+                  for (int i = 0; i < 3; i++) {
+                      pose[i] = new float[]{0, 0, 1};
+                      keys.get(i).clear();
+                  }
               }
 
               private void pick() {
@@ -395,22 +500,25 @@ jobs:
                   } else {
                       i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                       i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"video/*", "image/*"});
                   }
-                  i.setType("video/*");
                   startActivityForResult(i, 1);
               }
 
               @Override
               protected void onActivityResult(int request, int result, Intent data) {
                   super.onActivityResult(request, result, data);
-                  if (request == 2 && result == RESULT_OK && data != null) {
+                  if ((request == 2 || request == 3) && result == RESULT_OK && data != null) {
                       try {
                           getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
                       } catch (SecurityException ignored) {
                       }
-                      loadPhoto(data.getData());
-                      movePhoto = true;
-                      toast("Tap on the video to move the photo");
+                      removeOverlay();
+                      if (request == 2) loadPhoto(data.getData());
+                      else loadClip(data.getData());
+                      selected = 2;
+                      toast("Drag to move, pinch to resize");
                       refresh();
                   }
                   if (request == 1 && result == RESULT_OK && data != null) {
@@ -427,7 +535,9 @@ jobs:
                       position = 0;
                       mute = false;
                       caption = "";
-                      showEditor();
+                      String type = getContentResolver().getType(source);
+                      if (type != null && type.startsWith("image/")) photoProject(source);
+                      else showEditor();
                   }
               }
 
@@ -450,28 +560,12 @@ jobs:
 
                   video = new PlayerView(this);
                   video.setUseController(false);
-                  video.getVideoSurfaceView().setOnTouchListener((view, event) -> {
-                      if (event.getAction() == android.view.MotionEvent.ACTION_UP) {
-                          float x = Math.max(-1, Math.min(1, event.getX() / view.getWidth() * 2 - 1));
-                          float y = Math.max(-1, Math.min(1, 1 - event.getY() / view.getHeight() * 2));
-                          if (movePhoto && photo != null) {
-                              photoX = x;
-                              photoY = y;
-                          } else {
-                              textX = x;
-                              textY = y;
-                          }
-                          pending = true;
-                          if (!caption.isEmpty() || sticker > 0 || photo != null) refresh();
-                      }
-                      return true;
-                  });
+                  gestures(video.getVideoSurfaceView());
                   root.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
                   root.addView(button("▶ / ❚❚", () -> {
                       if (player == null) return;
                       if (player.isPlaying()) player.pause();
                       else {
-                          pending = false;
                           player.play();
                       }
                   }));
@@ -479,33 +573,16 @@ jobs:
                   LinearLayout tools = new LinearLayout(this);
                   tool(tools, "🖼\nCanvas", () -> choose("Canvas", ratios, canvas, i -> canvas = i));
                   tool(tools, "😀\nSticker", () -> choose("Sticker", stickers, sticker, i -> sticker = i));
-                  tool(tools, "✂\nCut From", () -> {
-                      if (player == null) return;
-                      cutA = (int) player.getCurrentPosition();
-                      cutB = 0;
-                      toast("Move to where the cut ends, then tap Cut To");
-                  });
-                  tool(tools, "✂\nCut To", () -> {
-                      if (player == null || player.getCurrentPosition() <= cutA) {
-                          toast("Move past the Cut From point first");
-                          return;
-                      }
-                      cutB = (int) player.getCurrentPosition();
-                      toast("Middle part removed");
-                  });
-                  tool(tools, "↺\nUndo Cut", () -> cutA = cutB = 0);
                   tool(tools, "⧉\nOverlay", this::overlayMenu);
-                  tool(tools, "◆\nKeyframe", this::addKey);
-                  tool(tools, "✖\nClear Keys", () -> {
-                      keys.clear();
-                      refresh();
-                  });
                   tool(tools, "▦\nOpacity", () -> choose("Opacity", new String[]{"100%", "70%", "40%"}, alpha, i -> alpha = i));
                   tool(tools, "T\nText", this::askText);
-                  tool(tools, "🔠\nSize", () -> choose("Size", sizes, size, i -> size = i));
+                  tool(tools, "🔠\nSize", () -> choose("Size", sizes, size, i -> {
+                      size = i;
+                      pose[1][2] = new float[]{0.6f, 1f, 1.6f}[i];
+                  }));
                   tool(tools, "🅰\nFont", () -> choose("Font", fonts, font, i -> font = i));
                   tool(tools, "🎨\nColor", () -> choose("Color", colorNames, color, i -> color = i));
-                  tool(tools, "↕\nPosition", () -> toast("Tap on the video to place the text"));
+                  tool(tools, "↕\nPosition", () -> toast("Drag the text with your finger, pinch to resize"));
                   tool(tools, "★\nEffect", () -> choose("Effect", effects, effect, i -> effect = i));
                   tool(tools, "◐\nFilter", () -> choose("Filter", filters, filter, i -> filter = i));
                   tool(tools, "⏩\nSpeed", () -> choose("Speed", speeds, speed, i -> speed = i));
@@ -530,6 +607,33 @@ jobs:
                   scroll.addView(tools);
                   root.addView(scroll);
 
+                  LinearLayout row = new LinearLayout(this);
+                  LinearLayout.LayoutParams equal = new LinearLayout.LayoutParams(0, -2, 1);
+                  row.addView(button("✂ From", () -> {
+                      if (player == null) return;
+                      cutA = (int) player.getCurrentPosition();
+                      cutB = 0;
+                      toast("Cut starts at " + time(cutA) + ". Drag to the end point, then tap Cut To");
+                  }), equal);
+                  row.addView(button("✂ To", () -> {
+                      if (player == null || player.getCurrentPosition() <= cutA) {
+                          toast("Move past the From point first");
+                          return;
+                      }
+                      cutB = (int) player.getCurrentPosition();
+                      toast("Removed " + time(cutA) + " - " + time(cutB));
+                  }), equal);
+                  row.addView(button("↺ Cut", () -> cutA = cutB = 0), equal);
+                  row.addView(button("◆ Key", this::addKey), equal);
+                  row.addView(button("◇ Clear", () -> {
+                      keys.get(selected).clear();
+                      redraw(true);
+                  }), equal);
+                  root.addView(row);
+                  clock = new TextView(this);
+                  clock.setTextColor(0xFFFFFFFF);
+                  clock.setGravity(Gravity.CENTER);
+                  root.addView(clock);
                   timeline = new LinearLayout(this);
                   root.addView(timeline, new LinearLayout.LayoutParams(-1, 130));
                   now = new SeekBar(this);
@@ -537,7 +641,10 @@ jobs:
                   root.addView(now);
                   now.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                       public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                          if (fromUser && player != null) player.seekTo(value);
+                          if (fromUser && player != null) {
+                              nowMs = value;
+                              player.seekTo(value);
+                          }
                       }
                       public void onStartTrackingTouch(SeekBar bar) {
                           if (player != null) player.pause();
@@ -611,7 +718,7 @@ jobs:
                   new AlertDialog.Builder(this).setTitle("Text").setView(box)
                           .setPositiveButton("OK", (d, w) -> {
                               caption = box.getText().toString().trim();
-                              movePhoto = false;
+                              selected = 1;
                               refresh();
                           })
                           .show();
@@ -711,17 +818,27 @@ jobs:
                       return m;
                   });
                   String text = ((sticker > 0 ? stickers[sticker] + "\n" : "") + caption).trim();
+                  v.add((MatrixTransformation) us -> {
+                      float[] p = at(0, sourceTime(us, forExport));
+                      Matrix m = new Matrix();
+                      m.postScale(p[2], p[2]);
+                      m.postTranslate(p[0], p[1]);
+                      return m;
+                  });
                   List<TextureOverlay> layers = new ArrayList<>();
-                  if (photo != null) {
-                      Bitmap picture = photo;
+                  Bitmap picture = photo;
+                  if (picture != null || !clip.isEmpty()) {
                       layers.add(new BitmapOverlay() {
                           @Override
                           public Bitmap getBitmap(long us) {
-                              return picture;
+                              if (picture != null) return picture;
+                              int count = clip.size();
+                          if (count == 0) return Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+                          return clip.get((int) (sourceTime(us, forExport) / 125 % count));
                           }
                           @Override
                           public OverlaySettings getOverlaySettings(long us) {
-                              return settings(us, true, forExport);
+                              return settings(us, 2, forExport);
                           }
                       });
                   }
@@ -738,7 +855,7 @@ jobs:
                           }
                           @Override
                           public OverlaySettings getOverlaySettings(long us) {
-                              return settings(us, false, forExport);
+                              return settings(us, 1, forExport);
                           }
                       });
                   }
