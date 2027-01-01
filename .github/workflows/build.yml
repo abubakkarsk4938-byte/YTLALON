@@ -1,0 +1,295 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/myeditor/app
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.myeditor.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.myeditor.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies { implementation 'androidx.media3:media3-transformer:1.4.1'
+                         implementation 'androidx.media3:media3-effect:1.4.1' }
+          EOF
+
+          mkdir -p app/src/main/res/drawable
+
+          cat > app/src/main/res/drawable/ic_logo.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#2A1458" android:pathData="M24,0H84Q108,0 108,24V84Q108,108 84,108H24Q0,108 0,84V24Q0,0 24,0Z"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="8" android:strokeLineCap="round" android:strokeLineJoin="round"
+                  android:pathData="M27,36L40,53L53,36M40,53V72M61,36V72H80"/>
+              <path android:fillColor="#FFC93C" android:pathData="M70,39L85,48L70,57Z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="YtLALON" android:icon="@drawable/ic_logo"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/myeditor/app/MainActivity.java <<'EOF'
+          package com.myeditor.app;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.widget.*;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.Effect;
+          import androidx.media3.common.audio.AudioProcessor;
+          import androidx.media3.common.audio.SonicAudioProcessor;
+          import androidx.media3.effect.*;
+          import android.graphics.Matrix;
+          import android.text.SpannableString;
+          import com.google.common.collect.ImmutableList;
+          import java.util.ArrayList;
+          import java.util.List;
+          import androidx.media3.transformer.*;
+          import java.io.*;
+          import java.nio.file.Files;
+
+          public class MainActivity extends Activity {
+              private VideoView video;
+              private SeekBar start, end;
+              private TextView info;
+              private Button save;
+              private Uri source;
+              private Spinner effect, speed;
+              private EditText caption;
+              private final String[] effects = {"সাধারণ", "সাদা-কালো", "উল্টো রং", "উজ্জ্বল", "অন্ধকার",
+                      "কড়া কনট্রাস্ট", "রঙিন", "উষ্ণ", "ঠান্ডা", "ভিনটেজ", "আয়না", "জুম", "শেক"};
+              private final String[] speeds = {"0.5x", "1x", "1.5x", "2x"};
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(32, 64, 32, 32);
+
+                  Button pick = new Button(this);
+                  pick.setText("ভিডিও বাছাই করুন");
+                  video = new VideoView(this);
+                  info = new TextView(this);
+                  start = new SeekBar(this);
+                  end = new SeekBar(this);
+                  save = new Button(this);
+                  save.setText("কেটে সেভ করুন");
+                  save.setEnabled(false);
+
+                  root.addView(pick);
+                  root.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
+                  root.addView(info);
+                  root.addView(start);
+                  root.addView(end);
+                      effect = new Spinner(this);
+                  effect.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, effects));
+                  speed = new Spinner(this);
+                  speed.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, speeds));
+                  speed.setSelection(1);
+                  caption = new EditText(this);
+                  caption.setHint("ভিডিওর উপর লেখা (ইচ্ছা হলে)");
+                  root.addView(effect);
+                  root.addView(speed);
+                  root.addView(caption);
+                  root.addView(save);
+                  setContentView(root);
+
+                  pick.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("video/*");
+                      startActivityForResult(i, 1);
+                  });
+
+                  video.setOnPreparedListener(p -> {
+                      int seconds = p.getDuration() / 1000;
+                      start.setMax(seconds);
+                      end.setMax(seconds);
+                      start.setProgress(0);
+                      end.setProgress(seconds);
+                      save.setEnabled(true);
+                      showRange();
+                      video.start();
+                  });
+
+                  SeekBar.OnSeekBarChangeListener listener = new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                          if (fromUser) video.seekTo(value * 1000);
+                          showRange();
+                      }
+                      public void onStartTrackingTouch(SeekBar bar) {}
+                      public void onStopTrackingTouch(SeekBar bar) {}
+                  };
+                  start.setOnSeekBarChangeListener(listener);
+                  end.setOnSeekBarChangeListener(listener);
+                  save.setOnClickListener(v -> export());
+              }
+
+              private void showRange() {
+                  info.setText("শুরু: " + start.getProgress() + " সে.   শেষ: " + end.getProgress() + " সে.");
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request == 1 && result == RESULT_OK && data != null) {
+                      source = data.getData();
+                      video.setVideoURI(source);
+                  }
+              }
+
+              private void export() {
+                  if (end.getProgress() <= start.getProgress()) {
+                      toast("শেষ সময় শুরুর চেয়ে বেশি দিন");
+                      return;
+                  }
+                  save.setEnabled(false);
+                  save.setText("সেভ হচ্ছে...");
+                  File temp = new File(getCacheDir(), "out.mp4");
+                  temp.delete();
+                  MediaItem item = new MediaItem.Builder()
+                          .setUri(source)
+                          .setClippingConfiguration(new MediaItem.ClippingConfiguration.Builder()
+                                  .setStartPositionMs(start.getProgress() * 1000L)
+                                  .setEndPositionMs(end.getProgress() * 1000L)
+                                  .build())
+                          .build();
+                  Transformer transformer = new Transformer.Builder(this)
+                          .addListener(new Transformer.Listener() {
+                              @Override
+                              public void onCompleted(Composition c, ExportResult r) {
+                                  copyToGallery(temp);
+                              }
+                              @Override
+                              public void onError(Composition c, ExportResult r, ExportException e) {
+                                  done("সমস্যা: " + e.getErrorCodeName());
+                              }
+                          })
+                          .build();
+                  transformer.start(edited(item), temp.getAbsolutePath());
+              }
+
+                  private EditedMediaItem edited(MediaItem item) {
+                      List<Effect> video = new ArrayList<>();
+                      List<AudioProcessor> audio = new ArrayList<>();
+                      switch (effect.getSelectedItemPosition()) {
+                              case 1: video.add(RgbFilter.createGrayscaleFilter()); break;
+                              case 2: video.add(RgbFilter.createInvertedFilter()); break;
+                              case 3: video.add(new Brightness(0.2f)); break;
+                              case 4: video.add(new Brightness(-0.2f)); break;
+                              case 5: video.add(new Contrast(0.4f)); break;
+                              case 6: video.add(new HslAdjustment.Builder().adjustSaturation(50).build()); break;
+                              case 7: video.add(new RgbAdjustment.Builder().setRedScale(1.2f).setBlueScale(0.8f).build()); break;
+                              case 8: video.add(new RgbAdjustment.Builder().setRedScale(0.8f).setBlueScale(1.2f).build()); break;
+                              case 9:
+                                  video.add(new HslAdjustment.Builder().adjustSaturation(-40).build());
+                                  video.add(new RgbAdjustment.Builder().setRedScale(1.15f).setBlueScale(0.85f).build());
+                                  break;
+                              case 10: video.add(new ScaleAndRotateTransformation.Builder().setScale(-1, 1).build()); break;
+                              case 11: video.add((MatrixTransformation) time -> {
+                                  Matrix m = new Matrix();
+                                  float z = 1f + 0.15f * (float) Math.abs(Math.sin(time / 1000000.0 * 2));
+                                  m.postScale(z, z);
+                                  return m;
+                              }); break;
+                              case 12: video.add((MatrixTransformation) time -> {
+                                  Matrix m = new Matrix();
+                                  m.postScale(1.08f, 1.08f);
+                                  m.postTranslate(0.03f * (float) Math.sin(time / 30000.0), 0.03f * (float) Math.cos(time / 23000.0));
+                                  return m;
+                              }); break;
+                      }
+                      float rate = Float.parseFloat(speeds[speed.getSelectedItemPosition()].replace("x", ""));
+                      if (rate != 1f) {
+                              SonicAudioProcessor sonic = new SonicAudioProcessor();
+                              sonic.setSpeed(rate);
+                              audio.add(sonic);
+                              video.add(new SpeedChangeEffect(rate));
+                      }
+                      String text = caption.getText().toString().trim();
+                      if (!text.isEmpty()) {
+                              video.add(new OverlayEffect(ImmutableList.of(
+                                          TextOverlay.createStaticTextOverlay(new SpannableString(text)))));
+                      }
+                      return new EditedMediaItem.Builder(item).setEffects(new Effects(audio, video)).build();
+                  }
+
+                  private void copyToGallery(File temp) {
+                  new Thread(() -> {
+                      String message = "গ্যালারির Movies ফোল্ডারে সেভ হয়েছে";
+                      try {
+                          ContentValues values = new ContentValues();
+                          values.put(MediaStore.Video.Media.DISPLAY_NAME, "edit_" + System.currentTimeMillis() + ".mp4");
+                          values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                          Uri target = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                          try (OutputStream out = getContentResolver().openOutputStream(target)) {
+                              Files.copy(temp.toPath(), out);
+                          }
+                      } catch (Exception e) {
+                          message = "সেভ করা যায়নি: " + e.getMessage();
+                      }
+                      String result = message;
+                      runOnUiThread(() -> done(result));
+                  }).start();
+              }
+
+              private void done(String message) {
+                  save.setEnabled(true);
+                  save.setText("কেটে সেভ করুন");
+                  toast(message);
+              }
+
+              private void toast(String message) {
+                  Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-editor-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
