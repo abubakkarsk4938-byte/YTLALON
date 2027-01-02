@@ -148,6 +148,7 @@ jobs:
                       nowMs = player.getCurrentPosition();
                       if (clock != null) clock.setText(time(nowMs) + " / " + time(Math.max(0, player.getDuration())));
                       if (cutB > cutA && nowMs >= cutA && nowMs < cutB - 100) player.seekTo(cutB);
+                      if (strip != null && player.isPlaying()) strip.scrollTo((int) (nowMs / 10), 0);
                       if (now != null && !now.isPressed()) {
                           now.setMax((int) Math.max(0, player.getDuration()));
                           now.setProgress((int) nowMs);
@@ -356,6 +357,7 @@ jobs:
               private ExoPlayer player;
               private long position;
               private SeekBar start, end;
+              private HorizontalScrollView strip;
               private TextView info;
               private Button export;
               private LinearLayout timeline;
@@ -592,20 +594,44 @@ jobs:
                   video.setUseController(false);
                   gestures(video.getVideoSurfaceView());
                   root.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
-                  root.addView(button("▶ / ❚❚", () -> {
+                  LinearLayout controls = new LinearLayout(this);
+                  LinearLayout.LayoutParams equal = new LinearLayout.LayoutParams(0, -2, 1);
+                  controls.addView(flat("↺", () -> cutA = cutB = 0), equal);
+                  controls.addView(flat("▶ / ❚❚", () -> {
                       if (player == null) return;
                       if (player.isPlaying()) player.pause();
-                      else {
-                          player.play();
-                      }
-                  }));
+                      else player.play();
+                  }), equal);
+                  controls.addView(flat("◆+", this::addKey), equal);
+                  root.addView(controls);
 
                   LinearLayout tools = new LinearLayout(this);
-                  tool(tools, "🖼\nCanvas", () -> choose("Canvas", ratios, canvas, i -> canvas = i));
-                  tool(tools, "😀\nSticker", () -> choose("Sticker", stickers, sticker, i -> sticker = i));
-                  tool(tools, "⧉\nOverlay", this::overlayMenu);
-                  tool(tools, "▦\nOpacity", () -> choose("Opacity", new String[]{"100%", "70%", "40%"}, alpha, i -> alpha = i));
+                  tool(tools, "⛶\nCanvas", () -> choose("Canvas", ratios, canvas, i -> canvas = i));
+                  tool(tools, "♪\nAudio", () -> toast("Audio is coming soon"));
+                  tool(tools, "☺\nSticker", () -> choose("Sticker", stickers, sticker, i -> sticker = i));
                   tool(tools, "T\nText", this::askText);
+                  tool(tools, "★\nEffect", () -> choose("Effect", effects, effect, i -> effect = i));
+                  tool(tools, "◐\nFilter", () -> choose("Filter", filters, filter, i -> filter = i));
+                  tool(tools, "⧉\nPIP", this::overlayMenu);
+                  tool(tools, "✂\nCut From", () -> {
+                      if (player == null) return;
+                      cutA = (int) player.getCurrentPosition();
+                      cutB = 0;
+                      toast("Cut starts at " + time(cutA) + ". Scroll to the end point, then tap Cut To");
+                  });
+                  tool(tools, "✂\nCut To", () -> {
+                      if (player == null || player.getCurrentPosition() <= cutA) {
+                          toast("Move past the From point first");
+                          return;
+                      }
+                      cutB = (int) player.getCurrentPosition();
+                      toast("Removed " + time(cutA) + " - " + time(cutB));
+                  });
+                  tool(tools, "◇\nClear Key", () -> {
+                      keys.get(selected).clear();
+                      redraw(true);
+                  });
+                  tool(tools, "▦\nOpacity", () -> choose("Opacity", new String[]{"100%", "70%", "40%"}, alpha, i -> alpha = i));
                   tool(tools, "🔠\nSize", () -> choose("Size", sizes, size, i -> {
                       size = i;
                       pose[1][2] = new float[]{0.6f, 1f, 1.6f}[i];
@@ -613,8 +639,6 @@ jobs:
                   tool(tools, "🅰\nFont", () -> choose("Font", fonts, font, i -> font = i));
                   tool(tools, "🎨\nColor", () -> choose("Color", colorNames, color, i -> color = i));
                   tool(tools, "↕\nPosition", () -> toast("Drag the text with your finger, pinch to resize"));
-                  tool(tools, "★\nEffect", () -> choose("Effect", effects, effect, i -> effect = i));
-                  tool(tools, "◐\nFilter", () -> choose("Filter", filters, filter, i -> filter = i));
                   tool(tools, "⏩\nSpeed", () -> choose("Speed", speeds, speed, i -> speed = i));
                   tool(tools, "✂\nCrop", () -> choose("Crop", ratios, crop, i -> crop = i));
                   tool(tools, "⟲\nRotate", () -> {
@@ -626,7 +650,7 @@ jobs:
                       toast(mute ? "Muted" : "Sound on");
                       if (player != null) player.setVolume(mute ? 0 : 1);
                   });
-                  String[] later = {"Audio", "PIP", "Background", "Animation",
+                  String[] later = {"Background", "Animation",
                           "AI Cut", "Voice Enhance", "Switch", "Enhance", "Stabilizer", "Cutout", "Mask",
                           "Templates", "Replace", "Voice Effect", "Duplicate", "Freeze",
                           "Capture", "Reverse", "Ease", "Auto Caption"};
@@ -634,92 +658,79 @@ jobs:
                       tool(tools, "⏳\n" + name, () -> toast(name + " is coming soon"));
                   }
                   HorizontalScrollView scroll = new HorizontalScrollView(this);
+                  scroll.setHorizontalScrollBarEnabled(false);
                   scroll.addView(tools);
                   root.addView(scroll);
 
-                  LinearLayout row = new LinearLayout(this);
-                  LinearLayout.LayoutParams equal = new LinearLayout.LayoutParams(0, -2, 1);
-                  row.addView(button("✂ From", () -> {
-                      if (player == null) return;
-                      cutA = (int) player.getCurrentPosition();
-                      cutB = 0;
-                      toast("Cut starts at " + time(cutA) + ". Drag to the end point, then tap Cut To");
-                  }), equal);
-                  row.addView(button("✂ To", () -> {
-                      if (player == null || player.getCurrentPosition() <= cutA) {
-                          toast("Move past the From point first");
-                          return;
-                      }
-                      cutB = (int) player.getCurrentPosition();
-                      toast("Removed " + time(cutA) + " - " + time(cutB));
-                  }), equal);
-                  row.addView(button("↺ Cut", () -> cutA = cutB = 0), equal);
-                  row.addView(button("◆ Key", this::addKey), equal);
-                  row.addView(button("◇ Clear", () -> {
-                      keys.get(selected).clear();
-                      redraw(true);
-                  }), equal);
-                  root.addView(row);
                   clock = new TextView(this);
                   clock.setTextColor(0xFFFFFFFF);
                   clock.setGravity(Gravity.CENTER);
                   root.addView(clock);
+
+                  int half = getResources().getDisplayMetrics().widthPixels / 2 - 24;
                   timeline = new LinearLayout(this);
-                  root.addView(timeline, new LinearLayout.LayoutParams(-1, 130));
-                  now = new SeekBar(this);
-                  now.setMax(0);
-                  root.addView(now);
-                  now.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                          if (fromUser && player != null) {
-                              nowMs = value;
-                              player.seekTo(value);
-                          }
-                      }
-                      public void onStartTrackingTouch(SeekBar bar) {
-                          if (player != null) player.pause();
-                      }
-                      public void onStopTrackingTouch(SeekBar bar) {}
+                  timeline.setPadding(half, 0, half, 0);
+                  strip = new HorizontalScrollView(this);
+                  strip.setHorizontalScrollBarEnabled(false);
+                  strip.addView(timeline);
+                  strip.setOnTouchListener((view, e) -> {
+                      if (e.getAction() == android.view.MotionEvent.ACTION_DOWN && player != null) player.pause();
+                      return false;
                   });
+                  strip.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+                      if (player == null || player.isPlaying()) return;
+                      nowMs = x * 10L;
+                      player.seekTo(nowMs);
+                  });
+                  View playhead = new View(this);
+                  playhead.setBackgroundColor(0xFFFFFFFF);
+                  FrameLayout holder = new FrameLayout(this);
+                  holder.addView(strip, new FrameLayout.LayoutParams(-1, -1));
+                  holder.addView(playhead, new FrameLayout.LayoutParams(6, -1, Gravity.CENTER_HORIZONTAL));
+                  root.addView(holder, new LinearLayout.LayoutParams(-1, 190));
+                  now = null;
+
                   info = new TextView(this);
                   info.setTextColor(0xFFFFFFFF);
-                  root.addView(info);
                   start = new SeekBar(this);
                   end = new SeekBar(this);
                   start.setMax(0);
                   end.setMax(0);
-                  root.addView(start);
-                  root.addView(end);
                   setContentView(root);
 
-                  SeekBar.OnSeekBarChangeListener listener = new SeekBar.OnSeekBarChangeListener() {
-                      public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                          if (fromUser && player != null) player.seekTo(value * 1000L);
-                          showRange();
-                      }
-                      public void onStartTrackingTouch(SeekBar bar) {}
-                      public void onStopTrackingTouch(SeekBar bar) {}
-                  };
-                  start.setOnSeekBarChangeListener(listener);
-                  end.setOnSeekBarChangeListener(listener);
                   refresh();
                   loadTimeline(source, timeline);
               }
 
-              private void loadTimeline(Uri uri, LinearLayout strip) {
+              private void loadTimeline(Uri uri, LinearLayout row) {
                   new Thread(() -> {
                       MediaMetadataRetriever reader = new MediaMetadataRetriever();
                       try {
                           reader.setDataSource(this, uri);
                           long ms = Long.parseLong(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
-                          for (int i = 0; i < 8; i++) {
-                              Bitmap frame = reader.getScaledFrameAtTime(ms * 1000 * i / 8,
-                                      MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 160);
+                          for (long t = 0; t < Math.min(ms, 300000); t += 2000) {
+                              Bitmap frame = reader.getScaledFrameAtTime(t * 1000,
+                                      MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 200, 200);
+                              int width = (int) (Math.min(2000, ms - t) / 10);
+                              String label = time(t);
                               runOnUiThread(() -> {
                                   ImageView image = new ImageView(this);
                                   image.setImageBitmap(frame);
                                   image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                                  strip.addView(image, new LinearLayout.LayoutParams(0, -1, 1));
+                                  TextView mark = new TextView(this);
+                                  mark.setText(label);
+                                  mark.setTextSize(10);
+                                  mark.setTextColor(0xFF9E9E9E);
+                                  mark.setSingleLine(true);
+                                  LinearLayout cell = new LinearLayout(this);
+                                  cell.setOrientation(LinearLayout.VERTICAL);
+                                  cell.addView(image, new LinearLayout.LayoutParams(-1, 130));
+                                  cell.addView(mark);
+                                  cell.setOnClickListener(v -> {
+                                      selected = 0;
+                                      toast("Video selected");
+                                  });
+                                  row.addView(cell, new LinearLayout.LayoutParams(width, -2));
                               });
                           }
                           reader.release();
@@ -728,8 +739,17 @@ jobs:
                   }).start();
               }
 
+              private Button flat(String label, Runnable action) {
+                  Button b = button(label, action);
+                  b.setBackgroundColor(0);
+                  b.setTextColor(0xFFFFFFFF);
+                  return b;
+              }
+
               private void tool(LinearLayout bar, String label, Runnable action) {
-                  bar.addView(button(label, action), new LinearLayout.LayoutParams(250, 180));
+                  Button b = flat(label, action);
+                  b.setTextSize(12);
+                  bar.addView(b, new LinearLayout.LayoutParams(200, 170));
               }
 
               private void choose(String title, String[] items, int current, IntConsumer picked) {
