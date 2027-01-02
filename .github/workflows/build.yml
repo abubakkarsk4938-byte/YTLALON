@@ -55,7 +55,7 @@ jobs:
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="YtLALON" android:icon="@drawable/ic_logo"
+              <application android:label="YtLALON" android:largeHeap="true" android:icon="@drawable/ic_logo"
                   android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:configChanges="orientation|screenSize">
@@ -258,6 +258,20 @@ jobs:
                   });
               }
 
+              private void showCrash() {
+                  String log = getSharedPreferences("crash", MODE_PRIVATE).getString("log", null);
+                  if (log == null) return;
+                  getSharedPreferences("crash", MODE_PRIVATE).edit().clear().apply();
+                  String text = log.substring(0, Math.min(log.length(), 3000));
+                  new AlertDialog.Builder(this).setTitle("The app closed last time").setMessage(text)
+                          .setPositiveButton("Copy", (d, w) -> {
+                              ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                                      .setPrimaryClip(android.content.ClipData.newPlainText("crash", text));
+                              toast("Copied");
+                          })
+                          .setNegativeButton("Close", null).show();
+              }
+
               private void follow() {
                   int i = partAt(nowMs);
                   if (i < 0) {
@@ -371,6 +385,17 @@ jobs:
                               c.drawRect(left + 4, 4, right - 4, h - 4, paint);
                               left = right;
                           }
+                          paint.setStyle(android.graphics.Paint.Style.FILL);
+                          paint.setColor(0xFFFF1744);
+                          for (List<float[]> list : keys) {
+                              for (float[] key : list) {
+                                  float x = pad + outOf((long) key[0]) / 10f;
+                                  c.save();
+                                  c.rotate(45, x, 65);
+                                  c.drawRect(x - 13, 52, x + 13, 78, paint);
+                                  c.restore();
+                              }
+                          }
                       }
                       @Override
                       public void setAlpha(int a) {}
@@ -424,6 +449,7 @@ jobs:
                       pose[selected] = current;
                   }
                   putKey(selected, nowMs);
+                  timeline.invalidate();
                   toast("Keyframe on " + targets[selected] + " at " + time(nowMs) + ". Move to another time, then drag or pinch.");
               }
 
@@ -432,7 +458,7 @@ jobs:
                   long t = android.os.SystemClock.uptimeMillis();
                   if (!force && t - lastDraw < 120) return;
                   lastDraw = t;
-                  player.seekTo(player.getCurrentPosition());
+                  player.seekTo(player.getCurrentPosition() ^ 1);
               }
 
               private boolean near(int target, float x, float y) {
@@ -473,7 +499,10 @@ jobs:
                       lastX = e.getX();
                       lastY = e.getY();
                       if (action != android.view.MotionEvent.ACTION_DOWN) {
-                          if (!keys.get(selected).isEmpty()) putKey(selected, nowMs);
+                          if (!keys.get(selected).isEmpty()) {
+                              putKey(selected, nowMs);
+                              timeline.invalidate();
+                          }
                           redraw(action == android.view.MotionEvent.ACTION_UP);
                       }
                       return true;
@@ -490,7 +519,7 @@ jobs:
                           reader.setDataSource(this, uri);
                           long ms = Long.parseLong(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
                           for (long t = 0; t < Math.min(ms, 15000) && uri.equals(clipUri); t += 125) {
-                              Bitmap frame = reader.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 300, 300);
+                              Bitmap frame = reader.getScaledFrameAtTime(t * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 240, 240);
                               if (frame != null) clip.add(frame.copy(Bitmap.Config.ARGB_8888, false));
                           }
                           reader.release();
@@ -540,7 +569,7 @@ jobs:
                       File out = new File(getFilesDir(), projectId + ".mp4");
                       Composition all = new Composition.Builder(Collections.singletonList(new EditedMediaItemSequence(items)))
                               .experimentalSetForceAudioTrack(true).build();
-                      new Transformer.Builder(this).addListener(new Transformer.Listener() {
+                      Transformer maker = new Transformer.Builder(this).addListener(new Transformer.Listener() {
                           @Override
                           public void onCompleted(Composition c, ExportResult r) {
                               source = Uri.fromFile(out);
@@ -551,7 +580,21 @@ jobs:
                               toast("Could not prepare: " + e.getErrorCodeName());
                               showHome();
                           }
-                      }).build().start(all, out.getAbsolutePath());
+                      }).build();
+                      maker.start(all, out.getAbsolutePath());
+                      Handler handler = new Handler(Looper.getMainLooper());
+                      ProgressHolder holder = new ProgressHolder();
+                      handler.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              int state = maker.getProgress(holder);
+                              if (state == Transformer.PROGRESS_STATE_NOT_STARTED) return;
+                              if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                  label.setText("Preparing your project... " + holder.progress + "%");
+                              }
+                              handler.postDelayed(this, 300);
+                          }
+                      });
                   } catch (Exception e) {
                       toast("Could not open those files");
                       showHome();
@@ -613,7 +656,14 @@ jobs:
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
+                  Thread.UncaughtExceptionHandler system = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                      getSharedPreferences("crash", MODE_PRIVATE).edit()
+                              .putString("log", android.util.Log.getStackTraceString(error)).commit();
+                      if (system != null) system.uncaughtException(thread, error);
+                  });
                   showHome();
+                  showCrash();
               }
 
               private LinearLayout column() {
@@ -811,7 +861,6 @@ jobs:
                       else loadClip(data.getData());
                       selected = 2;
                       toast("Drag to move, pinch to resize");
-                      refresh();
                   }
                   if (request == 1 && result == RESULT_OK && data != null) {
                       List<Uri> chosen = new ArrayList<>();
@@ -890,6 +939,7 @@ jobs:
                   tool(tools, "⏱\nDuration", this::durationMenu);
                   tool(tools, "◇\nClear Key", () -> {
                       keys.get(selected).clear();
+                      timeline.invalidate();
                       redraw(true);
                   });
                   tool(tools, "▦\nOpacity", () -> choose("Opacity", new String[]{"100%", "70%", "40%"}, alpha, i -> alpha = i));
@@ -1034,6 +1084,10 @@ jobs:
                   player.setVolume(mute ? 0 : Math.min(1, volume));
                   player.addListener(new Player.Listener() {
                       @Override
+                      public void onPlayerError(androidx.media3.common.PlaybackException error) {
+                          toast("Preview error: " + error.getErrorCodeName());
+                      }
+                      @Override
                       public void onPlaybackStateChanged(int state) {
                           if (state != Player.STATE_READY || export.isEnabled() || !export.getText().toString().equals("Export")) return;
                           if (segs.isEmpty()) segs.add(new float[]{0, player.getDuration(), 1, 0});
@@ -1056,8 +1110,8 @@ jobs:
               }
 
               @Override
-              protected void onStart() {
-                  super.onStart();
+              protected void onResume() {
+                  super.onResume();
                   if (editing && player == null) refresh();
               }
 
