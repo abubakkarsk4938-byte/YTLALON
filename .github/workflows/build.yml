@@ -127,7 +127,12 @@ jobs:
               private String projectId;
               private Bitmap photo;
               private Uri photoUri;
-              private int cutA, cutB, alpha;
+              private int alpha;
+              private final List<float[]> segs = new ArrayList<>();
+              private final Deque<List<float[]>> undo = new ArrayDeque<>();
+              private int picked = -1;
+              private long tapMs;
+              private float volume = 1;
               private boolean resume = true;
               private final float[][] pose = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
               private final List<List<float[]>> keys = Arrays.asList(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
@@ -147,7 +152,7 @@ jobs:
                       if (player == null) return;
                       nowMs = player.getCurrentPosition();
                       if (clock != null) clock.setText(time(nowMs) + " / " + time(Math.max(0, player.getDuration())));
-                      if (cutB > cutA && nowMs >= cutA && nowMs < cutB - 100) player.seekTo(cutB);
+                      if (player.isPlaying() && !segs.isEmpty()) follow();
                       if (strip != null && player.isPlaying()) strip.scrollTo((int) (nowMs / 10), 0);
                       if (now != null && !now.isPressed()) {
                           now.setMax((int) Math.max(0, player.getDuration()));
@@ -161,11 +166,152 @@ jobs:
                   return String.format(Locale.US, "%d:%02d.%d", ms / 60000, ms / 1000 % 60, ms / 100 % 10);
               }
 
-              private long sourceTime(long us, boolean forExport) {
-                  if (!forExport) return nowMs;
-                  long ms = start.getProgress() * 1000L + us / 1000;
-                  if (cutB > cutA && ms >= cutA) ms += cutB - Math.max(cutA, start.getProgress() * 1000);
-                  return ms;
+              private long sourceTime(long us, long[] base) {
+                  if (base == null) return nowMs;
+                  if (base[0] < 0) base[0] = us;
+                  return base[1] + (us - base[0]) / 1000;
+              }
+
+              private float speedOf(float[] part) {
+                  return Float.parseFloat(speeds[(int) part[2]].replace("x", ""));
+              }
+
+              private int partAt(long ms) {
+                  for (int i = 0; i < segs.size(); i++) {
+                      if (ms >= segs.get(i)[0] && ms < segs.get(i)[1]) return i;
+                  }
+                  return -1;
+              }
+
+              private void follow() {
+                  int i = partAt(nowMs);
+                  if (i < 0) {
+                      long next = (long) segs.get(0)[0];
+                      for (float[] part : segs) {
+                          if (part[0] > nowMs) {
+                              next = (long) part[0];
+                              break;
+                          }
+                      }
+                      player.seekTo(next);
+                  } else if (Math.abs(player.getPlaybackParameters().speed - speedOf(segs.get(i))) > 0.01f) {
+                      player.setPlaybackSpeed(speedOf(segs.get(i)));
+                  }
+              }
+
+              private void remember() {
+                  List<float[]> copy = new ArrayList<>();
+                  for (float[] part : segs) copy.add(part.clone());
+                  undo.push(copy);
+              }
+
+              private void undoClips() {
+                  if (undo.isEmpty()) {
+                      toast("Nothing to undo");
+                      return;
+                  }
+                  segs.clear();
+                  segs.addAll(undo.pop());
+                  picked = -1;
+                  timeline.invalidate();
+              }
+
+              private void split() {
+                  if (player == null) return;
+                  long ms = player.getCurrentPosition();
+                  int i = partAt(ms);
+                  if (i < 0 || ms - segs.get(i)[0] < 200 || segs.get(i)[1] - ms < 200) {
+                      toast("Scroll to the middle of a clip first");
+                      return;
+                  }
+                  remember();
+                  float[] part = segs.get(i);
+                  segs.add(i + 1, new float[]{ms, part[1], part[2]});
+                  part[1] = ms;
+                  picked = i + 1;
+                  timeline.invalidate();
+                  toast("Split at " + time(ms));
+              }
+
+              private void deletePart() {
+                  if (picked < 0 || picked >= segs.size()) {
+                      toast("Tap a clip on the timeline first");
+                      return;
+                  }
+                  if (segs.size() == 1) {
+                      toast("Split first, the last clip cannot be deleted");
+                      return;
+                  }
+                  remember();
+                  segs.remove(picked);
+                  picked = -1;
+                  timeline.invalidate();
+                  if (player != null) follow();
+              }
+
+              private void speedMenu() {
+                  if (picked < 0 || picked >= segs.size()) {
+                      toast("Tap a clip on the timeline first");
+                      return;
+                  }
+                  float[] part = segs.get(picked);
+                  new AlertDialog.Builder(this).setTitle("Speed of this clip")
+                          .setSingleChoiceItems(speeds, (int) part[2], (d, i) -> {
+                              remember();
+                              segs.get(picked)[2] = i;
+                              d.dismiss();
+                          }).show();
+              }
+
+              private void volumeMenu() {
+                  SeekBar bar = new SeekBar(this);
+                  bar.setMax(200);
+                  bar.setProgress(mute ? 0 : Math.round(volume * 100));
+                  AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Volume " + bar.getProgress())
+                          .setView(bar).setPositiveButton("\u2713", null).show();
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar b, int value, boolean fromUser) {
+                          volume = value / 100f;
+                          mute = value == 0;
+                          dialog.setTitle("Volume " + value);
+                          if (player != null) player.setVolume(Math.min(1, volume));
+                      }
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                  });
+              }
+
+              private android.graphics.drawable.Drawable marks(int pad) {
+                  return new android.graphics.drawable.Drawable() {
+                      @Override
+                      public void draw(android.graphics.Canvas c) {
+                          android.graphics.Paint paint = new android.graphics.Paint();
+                          float end = pad, h = 130;
+                          for (int i = 0; i < segs.size(); i++) {
+                              float left = pad + segs.get(i)[0] / 10, right = pad + segs.get(i)[1] / 10;
+                              paint.setStyle(android.graphics.Paint.Style.FILL);
+                              paint.setColor(0xE6121216);
+                              if (left > end) c.drawRect(end, 0, left, h, paint);
+                              paint.setStyle(android.graphics.Paint.Style.STROKE);
+                              paint.setStrokeWidth(i == picked ? 10 : 4);
+                              paint.setColor(i == picked ? 0xFFFFFFFF : 0xFFFFC93C);
+                              c.drawRect(left + 4, 4, right - 4, h - 4, paint);
+                              end = right;
+                          }
+                          paint.setStyle(android.graphics.Paint.Style.FILL);
+                          paint.setColor(0xE6121216);
+                          float total = timeline.getWidth() - pad;
+                          if (!segs.isEmpty() && total > end) c.drawRect(end, 0, total, h, paint);
+                      }
+                      @Override
+                      public void setAlpha(int a) {}
+                      @Override
+                      public void setColorFilter(android.graphics.ColorFilter f) {}
+                      @Override
+                      public int getOpacity() {
+                          return android.graphics.PixelFormat.TRANSLUCENT;
+                      }
+                  };
               }
 
               private float[] at(int target, long ms) {
@@ -193,8 +339,8 @@ jobs:
                   }
               }
 
-              private OverlaySettings settings(long us, int target, boolean forExport) {
-                  float[] p = at(target, sourceTime(us, forExport));
+              private OverlaySettings settings(long us, int target, long[] base) {
+                  float[] p = at(target, sourceTime(us, base));
                   return new OverlaySettings.Builder().setBackgroundFrameAnchor(
                           Math.max(-1, Math.min(1, p[0])), Math.max(-1, Math.min(1, p[1]))).setScale(p[2], p[2])
                           .setAlphaScale(target == 2 ? new float[]{1f, 0.7f, 0.4f}[alpha] : 1f).build();
@@ -460,9 +606,11 @@ jobs:
                       o.put("y", textY);
                       o.put("mute", mute);
                       o.put("caption", caption);
-                      o.put("cutA", cutA);
-                      o.put("cutB", cutB);
                       o.put("alpha", alpha);
+                      o.put("volume", volume);
+                      org.json.JSONArray clips = new org.json.JSONArray();
+                      for (float[] part : segs) for (float value : part) clips.put((double) value);
+                      o.put("segs", clips);
                       o.put("photo", photoUri == null ? "" : photoUri.toString());
                       o.put("clip", clipUri == null ? "" : clipUri.toString());
                       org.json.JSONArray t = new org.json.JSONArray();
@@ -495,9 +643,12 @@ jobs:
                       mute = o.getBoolean("mute");
                       caption = o.getString("caption");
                       resetExtras();
-                      cutA = o.optInt("cutA");
-                      cutB = o.optInt("cutB");
                       alpha = o.optInt("alpha");
+                      volume = (float) o.optDouble("volume", 1);
+                      org.json.JSONArray clips = o.optJSONArray("segs");
+                      for (int i = 0; clips != null && i + 2 < clips.length(); i += 3) {
+                          segs.add(new float[]{(float) clips.getDouble(i), (float) clips.getDouble(i + 1), (float) clips.getDouble(i + 2)});
+                      }
                       if (!o.optString("photo").isEmpty()) loadPhoto(Uri.parse(o.optString("photo")));
                       if (!o.optString("clip").isEmpty()) loadClip(Uri.parse(o.optString("clip")));
                       org.json.JSONArray t = o.optJSONArray("t");
@@ -517,7 +668,11 @@ jobs:
 
               private void resetExtras() {
                   removeOverlay();
-                  cutA = cutB = alpha = selected = 0;
+                  alpha = selected = 0;
+                  segs.clear();
+                  undo.clear();
+                  picked = -1;
+                  volume = 1;
                   resume = true;
                   for (int i = 0; i < 3; i++) {
                       pose[i] = new float[]{0, 0, 1};
@@ -596,7 +751,7 @@ jobs:
                   root.addView(video, new LinearLayout.LayoutParams(-1, 0, 1));
                   LinearLayout controls = new LinearLayout(this);
                   LinearLayout.LayoutParams equal = new LinearLayout.LayoutParams(0, -2, 1);
-                  controls.addView(flat("↺", () -> cutA = cutB = 0), equal);
+                  controls.addView(flat("↺", this::undoClips), equal);
                   controls.addView(flat("▶ / ❚❚", () -> {
                       if (player == null) return;
                       if (player.isPlaying()) player.pause();
@@ -613,20 +768,10 @@ jobs:
                   tool(tools, "★\nEffect", () -> choose("Effect", effects, effect, i -> effect = i));
                   tool(tools, "◐\nFilter", () -> choose("Filter", filters, filter, i -> filter = i));
                   tool(tools, "⧉\nPIP", this::overlayMenu);
-                  tool(tools, "✂\nCut From", () -> {
-                      if (player == null) return;
-                      cutA = (int) player.getCurrentPosition();
-                      cutB = 0;
-                      toast("Cut starts at " + time(cutA) + ". Scroll to the end point, then tap Cut To");
-                  });
-                  tool(tools, "✂\nCut To", () -> {
-                      if (player == null || player.getCurrentPosition() <= cutA) {
-                          toast("Move past the From point first");
-                          return;
-                      }
-                      cutB = (int) player.getCurrentPosition();
-                      toast("Removed " + time(cutA) + " - " + time(cutB));
-                  });
+                  tool(tools, "✂\nSplit", this::split);
+                  tool(tools, "🗑\nDelete", this::deletePart);
+                  tool(tools, "⏩\nSpeed", this::speedMenu);
+                  tool(tools, "🔊\nVolume", this::volumeMenu);
                   tool(tools, "◇\nClear Key", () -> {
                       keys.get(selected).clear();
                       redraw(true);
@@ -639,16 +784,10 @@ jobs:
                   tool(tools, "🅰\nFont", () -> choose("Font", fonts, font, i -> font = i));
                   tool(tools, "🎨\nColor", () -> choose("Color", colorNames, color, i -> color = i));
                   tool(tools, "↕\nPosition", () -> toast("Drag the text with your finger, pinch to resize"));
-                  tool(tools, "⏩\nSpeed", () -> choose("Speed", speeds, speed, i -> speed = i));
                   tool(tools, "✂\nCrop", () -> choose("Crop", ratios, crop, i -> crop = i));
                   tool(tools, "⟲\nRotate", () -> {
                       turn = (turn + 1) % 4;
                       refresh();
-                  });
-                  tool(tools, "🔊\nVolume", () -> {
-                      mute = !mute;
-                      toast(mute ? "Muted" : "Sound on");
-                      if (player != null) player.setVolume(mute ? 0 : 1);
                   });
                   String[] later = {"Background", "Animation",
                           "AI Cut", "Voice Enhance", "Switch", "Enhance", "Stabilizer", "Cutout", "Mask",
@@ -670,6 +809,7 @@ jobs:
                   int half = getResources().getDisplayMetrics().widthPixels / 2 - 24;
                   timeline = new LinearLayout(this);
                   timeline.setPadding(half, 0, half, 0);
+                  timeline.setForeground(marks(half));
                   strip = new HorizontalScrollView(this);
                   strip.setHorizontalScrollBarEnabled(false);
                   strip.addView(timeline);
@@ -713,6 +853,7 @@ jobs:
                                       MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 200, 200);
                               int width = (int) (Math.min(2000, ms - t) / 10);
                               String label = time(t);
+                              long from = t;
                               runOnUiThread(() -> {
                                   ImageView image = new ImageView(this);
                                   image.setImageBitmap(frame);
@@ -726,9 +867,14 @@ jobs:
                                   cell.setOrientation(LinearLayout.VERTICAL);
                                   cell.addView(image, new LinearLayout.LayoutParams(-1, 130));
                                   cell.addView(mark);
+                                  cell.setOnTouchListener((view, e) -> {
+                                      tapMs = from + (long) (e.getX() * 10);
+                                      return false;
+                                  });
                                   cell.setOnClickListener(v -> {
                                       selected = 0;
-                                      toast("Video selected");
+                                      picked = partAt(tapMs);
+                                      row.invalidate();
                                   });
                                   row.addView(cell, new LinearLayout.LayoutParams(width, -2));
                               });
@@ -778,10 +924,6 @@ jobs:
                   info.setText("Trim: " + start.getProgress() + "s - " + end.getProgress() + "s");
               }
 
-              private float rate() {
-                  return Float.parseFloat(speeds[speed].replace("x", ""));
-              }
-
               private void releasePlayer() {
                   if (player == null) return;
                   position = player.getCurrentPosition();
@@ -795,24 +937,17 @@ jobs:
                   releasePlayer();
                   player = new ExoPlayer.Builder(this).build();
                   video.setPlayer(player);
-                  player.setVideoEffects(videoEffects(false));
+                  player.setVideoEffects(videoEffects(null));
                   player.setMediaItem(MediaItem.fromUri(source));
                   player.setRepeatMode(Player.REPEAT_MODE_ONE);
-                  player.setPlaybackSpeed(rate());
-                  player.setVolume(mute ? 0 : 1);
+                  player.setVolume(mute ? 0 : Math.min(1, volume));
                   player.addListener(new Player.Listener() {
                       @Override
                       public void onPlaybackStateChanged(int state) {
                           if (state != Player.STATE_READY || export.isEnabled() || !export.getText().toString().equals("Export")) return;
-                          int seconds = (int) (player.getDuration() / 1000);
-                          if (end.getMax() != seconds) {
-                              start.setMax(seconds);
-                              end.setMax(seconds);
-                              end.setProgress(savedEnd > 0 ? savedEnd : seconds);
-                              start.setProgress(savedStart);
-                          }
+                          if (segs.isEmpty()) segs.add(new float[]{0, player.getDuration(), 1});
+                          timeline.invalidate();
                           export.setEnabled(true);
-                          showRange();
                       }
                   });
                   player.seekTo(position);
@@ -835,7 +970,7 @@ jobs:
                   if (editing && player == null) refresh();
               }
 
-              private List<Effect> videoEffects(boolean forExport) {
+              private List<Effect> videoEffects(long[] base) {
                   List<Effect> v = new ArrayList<>();
                   if (turn > 0) v.add(new ScaleAndRotateTransformation.Builder().setRotationDegrees(turn * 90f).build());
                   if (crop > 0) v.add(Presentation.createForAspectRatio(ratioValues[crop], Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP));
@@ -869,7 +1004,7 @@ jobs:
                   });
                   String text = ((sticker > 0 ? stickers[sticker] + "\n" : "") + caption).trim();
                   v.add((MatrixTransformation) us -> {
-                      float[] p = at(0, sourceTime(us, forExport));
+                      float[] p = at(0, sourceTime(us, base));
                       Matrix m = new Matrix();
                       m.postScale(p[2], p[2]);
                       m.postTranslate(p[0], p[1]);
@@ -884,11 +1019,11 @@ jobs:
                               if (picture != null) return picture;
                               int count = clip.size();
                           if (count == 0) return Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
-                          return clip.get((int) (sourceTime(us, forExport) / 125 % count));
+                          return clip.get((int) (sourceTime(us, base) / 125 % count));
                           }
                           @Override
                           public OverlaySettings getOverlaySettings(long us) {
-                              return settings(us, 2, forExport);
+                              return settings(us, 2, base);
                           }
                       });
                   }
@@ -905,7 +1040,7 @@ jobs:
                           }
                           @Override
                           public OverlaySettings getOverlaySettings(long us) {
-                              return settings(us, 1, forExport);
+                              return settings(us, 1, base);
                           }
                       });
                   }
@@ -925,16 +1060,27 @@ jobs:
                   return v;
               }
 
-              private EditedMediaItem edited(MediaItem item) {
-                  List<Effect> v = videoEffects(true);
+              private EditedMediaItem edited(float[] part) {
+                  List<Effect> v = videoEffects(new long[]{-1, (long) part[0]});
                   List<AudioProcessor> a = new ArrayList<>();
-                  if (rate() != 1f) {
+                  float rate = speedOf(part);
+                  if (rate != 1f) {
                       SonicAudioProcessor sonic = new SonicAudioProcessor();
-                      sonic.setSpeed(rate());
+                      sonic.setSpeed(rate);
                       a.add(sonic);
-                      v.add(new SpeedChangeEffect(rate()));
+                      v.add(new SpeedChangeEffect(rate));
                   }
-                  return new EditedMediaItem.Builder(item).setRemoveAudio(mute).setEffects(new Effects(a, v)).build();
+                  if (!mute && volume != 1f) {
+                      androidx.media3.common.audio.ChannelMixingAudioProcessor mixer =
+                              new androidx.media3.common.audio.ChannelMixingAudioProcessor();
+                      for (int channels = 1; channels <= 2; channels++) {
+                          mixer.putChannelMixingMatrix(
+                                  androidx.media3.common.audio.ChannelMixingMatrix.create(channels, channels).scaleBy(volume));
+                      }
+                      a.add(mixer);
+                  }
+                  return new EditedMediaItem.Builder(clip((long) part[0], (long) part[1]))
+                          .setRemoveAudio(mute).setEffects(new Effects(a, v)).build();
               }
 
               private MediaItem clip(long from, long to) {
@@ -947,26 +1093,13 @@ jobs:
               }
 
               private void export() {
-                  if (end.getProgress() <= start.getProgress()) {
-                      toast("End must be after start");
-                      return;
-                  }
+                  if (segs.isEmpty()) return;
                   export.setEnabled(false);
                   export.setText("Saving...");
                   File temp = new File(getCacheDir(), "out.mp4");
                   temp.delete();
-                  long from = start.getProgress() * 1000L, to = end.getProgress() * 1000L;
                   List<EditedMediaItem> parts = new ArrayList<>();
-                  if (cutB > cutA) {
-                      if (cutA > from) parts.add(edited(clip(from, Math.min(cutA, to))));
-                      if (cutB < to) parts.add(edited(clip(Math.max(cutB, from), to)));
-                  } else {
-                      parts.add(edited(clip(from, to)));
-                  }
-                  if (parts.isEmpty()) {
-                      done("Nothing left to export");
-                      return;
-                  }
+                  for (float[] part : segs) parts.add(edited(part));
                   Composition composition = new Composition.Builder(
                           Collections.singletonList(new EditedMediaItemSequence(parts))).build();
                   if (player != null) player.pause();
